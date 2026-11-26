@@ -1,0 +1,18 @@
+# Requirements for LLMs.ipynb and pytorch_basics.ipynb 
+# Install into the project venv:
+#   .venv/bin/pip install -r requirements.txt
+#
+# Part 5 (xLSTM) needs the xlstm package; its CPU ("vanilla") backend works
+# without a GPU. On machines without CUDA you can install a much smaller
+# CPU-only torch with:
+#   .venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+numpy
+pandas
+scipy
+matplotlib
+networkx
+torch
+omegaconf
+dacite
+xlstm

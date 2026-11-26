@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Virtual environment
+.venv/
+venv/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Data: the speech corpus stays out of git, the license stays in
+data/trump/*.txt
+!data/trump/LICENSE*
+
+# Model checkpoints and outputs
+*.pt
+*.pth
+*.ckpt
+outputs/
+
+# OS and editor
+.DS_Store
+Thumbs.db
+.vscode/
