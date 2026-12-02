@@ -49,6 +49,8 @@ docs/*
 !docs/decisions/
 !docs/theory/
 !docs/interview/
+!docs/phases/
 !docs/environment.md
 !docs/measurements.md
 !docs/references.md
+!docs/workflow.md
