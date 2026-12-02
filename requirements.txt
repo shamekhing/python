@@ -16,3 +16,17 @@ torch
 omegaconf
 dacite
 xlstm
+
+# ---------------------------------------------------------------------------
+# AI:AT platform — appended per phase (task 0.2 deviation: the file already
+# contained notebook deps, so platform deps are appended and pinned below
+# rather than starting from an empty file).
+# Phase 0/1: repo, environment, mock backend, LLM client. Pinned after install
+# on Python 3.14.4 (.venv).
+# ---------------------------------------------------------------------------
+fastapi==0.165.0
+uvicorn==0.55.0
+httpx==0.29.0
+pytest==9.2.0
+python-dotenv==1.2.4
+

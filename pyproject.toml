@@ -1,0 +1,7 @@
+# AI:AT platform — tool configuration.
+# The build plan lives in ./README (never edited); this file only configures tooling.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"

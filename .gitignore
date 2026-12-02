@@ -20,10 +20,35 @@ data/trump/*.txt
 *.ckpt
 outputs/
 
+# Secrets and environment files
+.env
+.env.*
+!.env.example
+
+# Test/tool caches
+.pytest_cache/
+
+# Runtime artifacts and local model/weights storage
+*.sqlite
+*.sqlite3
+models/
+data/private/
+
+# Load-test raw results (summaries may be committed explicitly)
+loadtest/results/*.csv
+
 # OS and editor
 .DS_Store
 Thumbs.db
 .vscode/
 
-
-docs/
+# Personal notes and captures under docs/ stay out of Git; the platform docs
+# authored by this build are re-included below and are screened for secrets.
+docs/*
+!docs/architecture/
+!docs/decisions/
+!docs/theory/
+!docs/interview/
+!docs/environment.md
+!docs/measurements.md
+!docs/references.md
