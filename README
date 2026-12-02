@@ -1,0 +1,1170 @@
+# AI:AT Build Plan: From an Empty Repo to a Demonstrable Inference Platform
+
+Purpose: build, from scratch and with AI assistance, a small multi-tenant LLM serving and RAG platform that can be run and explained live. Everything is local, reversible, and labelled honestly.
+
+How to read this file:
+- Work in **phases**. Each phase has a goal, tasks, **a prompt block to give your AI assistant**, an acceptance check, interview talking points, and pitfalls.
+- Never skip the acceptance check. A step that was not verified is not done.
+- Paste one task at a time into the AI, not the whole phase. Verify each output before moving on.
+- Every claim you make in the interview must match an evidence label (section 2).
+
+---
+
+## 0. Contents
+
+1. Ground rules
+2. Evidence labels
+3. What you already have (assets from your uploaded docs)
+4. Target architecture
+5. Repository layout
+6. Phase 0: Repo, environment, backend
+7. Phase 1: LLM client
+8. Phase 2: Multi-tenant gateway
+9. Phase 3: Metrics, dashboards, load testing
+10. Phase 4: RAG pipeline and evaluation
+11. Phase 5: Agentic RAG and tree-based retrieval
+12. Phase 6: Kubernetes in a disposable cluster
+13. Phase 7: KServe and GPU scheduling (design, and run if feasible)
+14. Phase 8: Architecture documentation
+15. Phase 9: Theory cards
+16. Phase 10: Interview defence of the build
+17. Appendix A: Weaknesses and corrections in the README you were given
+18. Appendix B: Decision tables with pros and cons
+19. Appendix C: Troubleshooting
+20. Appendix D: Master checklist
+21. Appendix E: Priority cut lines
+
+---
+
+## 1. Ground rules
+
+1. **Small and reversible.** Use venvs, containers, and a disposable cluster. No system-wide installs unless a phase says so, and every phase that creates something has a cleanup step.
+2. **One concept per demo.** A demo that shows one thing clearly beats a platform that shows five things vaguely.
+3. **Measure, do not invent.** If a metric was not collected, you do not quote it.
+4. **Label design-only work as design-only.** A manifest that was never applied is `DESIGN ONLY`.
+5. **Use the AI as a pair programmer, not an author.** You must be able to explain every line that ends up in the repo. After each AI output, ask it to explain the riskiest part, then test that part yourself.
+6. **Commit after every passing check.** Small commits with clear messages give you a history you can talk through.
+7. **No secrets in Git.** `.env` is ignored. `.env.example` has placeholders only.
+8. **Do not expose anything to the public internet.** Bind to `127.0.0.1` unless you have a reason.
+
+### How to prompt the AI well (applies to every phase)
+
+- State the goal, the constraints (language, libraries, reversibility), and the acceptance check up front.
+- Ask for the smallest working version first, then iterate.
+- Ask it to list assumptions and anything it is unsure about, including library versions.
+- Ask for tests together with the code.
+- When it uses a library API you do not recognise, ask it to cite the doc page, then open that page yourself. Library APIs change; verify against current docs.
+- When something fails, paste the full error and the command that produced it, not a summary.
+
+---
+
+## 2. Evidence labels
+
+Use these in the README and in your notes.
+
+| Label | Meaning |
+|---|---|
+| `READ` | You read the documentation or paper. |
+| `UNDERSTOOD` | You can explain it without notes. |
+| `IMPLEMENTED` | You built it and it ran once. |
+| `TESTED` | Automated tests or a defined evaluation cover it. |
+| `MEASURED` | You collected numbers and recorded how. |
+| `DEPLOYED-LOCAL` | It runs in a local container or local cluster. |
+| `DESIGN ONLY` | Written or drawn but never executed. |
+| `MOCK` | A stand-in component that imitates a real one. |
+| `INTERVIEW-READY` | Explained aloud, with trade-offs and limits. |
+
+Rule: `DESIGN ONLY` and `MOCK` items must be called that in the interview.
+
+---
+
+## 3. What you already have (from your uploaded docs)
+
+These come from your `comp_ser` docs. They are real, working experience, and the build below reuses them rather than starting over.
+
+| Asset | Where it shows up in this plan |
+|---|---|
+| Rootful Podman with GPU pinning by UUID (`nvidia-smi -L`) | Phase 0 backend, Phase 7 GPU discussion |
+| vLLM serving Gemma 4 26B-A4B NVFP4 (versions 0.19.1 to 0.26.0) | Phase 0 backend, Phase 3 metrics |
+| vLLM serving Qwen3.8 27B NVFP4 with MTP/DSpark speculative decoding and the Responses API | Phase 0 backend, Phase 3 load tests |
+| fp8 KV cache, max sequences, context length, GPU memory utilization knobs | Phase 3 sweeps, Phase 9 theory |
+| Open WebUI, Qdrant, Docling | Phase 4 RAG |
+| BookStack to OIKB to Open WebUI incremental nightly sync | Phase 4 talking point on incremental ingestion |
+| Restic stop-backup-start Podman backups | Phase 8 operations talking point |
+| Hardware: one RTX PRO 6000 Blackwell Max-Q, 96 GB | All GPU discussion |
+
+Honest gaps (not experienced, only to be learned in this build): Kubernetes, KServe, GPU scheduling in Kubernetes, multi-tenancy and quotas, token metering, Prometheus and Grafana, Slurm and HPC scheduling, MIG and time-slicing.
+
+Your docs also show you already run things at conservative GPU memory settings (for example 0.40 for Gemma and 0.90 for Qwen). When you add an embedding model or run two services on the same GPU, check free VRAM first with `nvidia-smi` and remember the vLLM utilization flag is a fraction of total memory per instance.
+
+---
+
+## 4. Target architecture
+
+```text
+                 +-----------------------------+
+ client(s) ----> |  Gateway (FastAPI)          |
+ (tenant keys)   |  - auth: key -> tenant      |
+                 |  - rate limit, token quota  |
+                 |  - token metering           |
+                 |  - request IDs, logging     |
+                 |  - /metrics (Prometheus)    |
+                 +--------------+--------------+
+                                |
+                                v
+                 +-----------------------------+
+                 |  vLLM (OpenAI-compatible)   |   <-- your existing Podman setup
+                 |  /v1/chat/completions       |
+                 |  /metrics                   |
+                 +-----------------------------+
+
+ RAG service (Python) ---> Qdrant (Podman) ; Docling for extraction ; embeddings model
+        |
+        +--> calls the Gateway for generation (so RAG traffic is metered too)
+
+ Prometheus ---> scrapes Gateway + vLLM ---> Grafana dashboards + one alert rule
+
+ Phase 6/7: the same gateway and a mock backend packaged for a disposable kind cluster
+```
+
+Request flow to be able to draw from memory:
+
+`Client -> Gateway -> authentication -> tenant policy (rate limit, quota) -> backend (vLLM) -> response -> token accounting -> usage store -> metrics`
+
+---
+
+## 5. Repository layout
+
+```text
+ai-at-platform/
+├── README.md
+├── .gitignore
+├── .env.example
+├── requirements.txt
+├── pyproject.toml                (optional, for pytest config)
+├── Makefile                      (optional shortcuts)
+│
+├── backend/
+│   ├── README.md                 (how your vLLM is started; links to your Podman docs)
+│   └── mock_backend/             (MOCK OpenAI-compatible server for CI and Kubernetes)
+│       ├── app.py
+│       └── Dockerfile
+│
+├── client/
+│   ├── llm_client.py
+│   └── README.md
+│
+├── gateway/
+│   ├── app.py
+│   ├── auth.py
+│   ├── limits.py
+│   ├── metering.py
+│   ├── metrics.py
+│   ├── storage.py
+│   ├── tenants.example.yaml
+│   ├── Dockerfile
+│   └── README.md
+│
+├── observability/
+│   ├── prometheus.yml
+│   ├── alerts.yml
+│   ├── grafana/
+│   │   └── dashboards/
+│   └── README.md
+│
+├── loadtest/
+│   ├── loadgen.py
+│   ├── scenarios.yaml
+│   ├── results/                  (csv, plots; large files stay out of Git)
+│   └── README.md
+│
+├── rag/
+│   ├── data/sample_pdfs/         (only redistributable files)
+│   ├── ingest.py
+│   ├── chunking.py
+│   ├── embed.py
+│   ├── retrieve.py
+│   ├── answer.py
+│   ├── agentic.py
+│   ├── tree_index.py
+│   ├── eval/
+│   │   ├── questions.jsonl
+│   │   └── run_eval.py
+│   └── README.md
+│
+├── k8s/
+│   ├── kind-config.yaml
+│   ├── base/                     (deployment, service, configmap, secret example)
+│   ├── tenants/                  (namespaces, resource quotas)
+│   ├── hpa.yaml
+│   ├── kserve/                   (DESIGN ONLY unless it runs)
+│   ├── gpu/                      (DESIGN ONLY unless tested)
+│   └── README.md
+│
+├── tests/
+│   ├── test_client.py
+│   ├── test_auth.py
+│   ├── test_limits.py
+│   ├── test_metering.py
+│   ├── test_chunking.py
+│   └── test_retrieval_filter.py
+│
+├── scripts/
+│   ├── setup.sh
+│   ├── run_checks.sh
+│   └── cleanup_local.sh
+│
+└── docs/
+    ├── architecture/
+    │   ├── inference-platform.md
+    │   ├── multi-tenant-request-flow.md
+    │   └── rag-pipeline.md
+    ├── theory/                   (one page per theory card)
+    ├── decisions/                (short ADR-style notes for each choice)
+    ├── interview/
+    │   ├── demo-script.md
+    │   ├── project-stories.md
+    │   └── qa-bank.md
+    └── references.md
+```
+
+Create directories only when a phase needs them. Empty folders in a repo look like unfinished work.
+
+---
+
+## 6. Phase 0: Repo, environment, backend
+
+### Goal
+A clean repo with a working Python environment and a reachable OpenAI-compatible endpoint that returns token usage.
+
+### Tasks
+
+**0.1 Initialise the repo**
+- `git init`
+- Create `.gitignore` with at least: `.venv/`, `__pycache__/`, `*.py[cod]`, `.pytest_cache/`, `.env`, `.env.*`, `!.env.example`, `models/`, `data/private/`, `loadtest/results/*.csv` (or keep small ones), `*.sqlite`, `.ipynb_checkpoints/`
+- Create `README.md` with the evidence-label table (section 2 of this file) and an empty "status" table you will fill as you go.
+
+**0.2 Python environment**
+- `python3 -m venv .venv && source .venv/bin/activate`
+- `python -m pip install --upgrade pip`
+- Create `requirements.txt` empty. Add dependencies only when a phase needs them, and pin versions once the phase works (`pip freeze` filtered, or `pip-compile` if you use it).
+
+**0.3 Record your environment**
+Create `docs/environment.md` with: OS and version, Python version, Podman version, NVIDIA driver and CUDA versions (`nvidia-smi`), GPU model, and the vLLM image tag you run. This is evidence and also saves time debugging later.
+
+**0.4 Backend choice**
+Pick one and record the decision in `docs/decisions/0001-backend.md`.
+
+| Option | Pros | Cons |
+|---|---|---|
+| Your existing vLLM (Qwen3.8 or Gemma) | Real model, real vLLM metrics, strongest demo, uses experience you already have | Needs the GPU; heavy to start; version-specific flags |
+| A small model on vLLM | Faster start, still real metrics | Less impressive output; may need a different config |
+| Mock OpenAI-compatible server | Runs anywhere including `kind`; deterministic for tests | No real vLLM behavior; must be labelled MOCK |
+
+Recommended: **use real vLLM for demos and the mock for tests and Kubernetes.** Build both. The mock is small.
+
+**0.5 Start vLLM from your existing doc**
+- Use your validated Podman command from your own docs. Pin the GPU by UUID: get it with `nvidia-smi -L`, then `--gpus '"device=GPU-<uuid>"'`.
+- Bind the published port to localhost (for example `-p 127.0.0.1:8000:8000`) so it is not exposed to the network.
+- Record the exact command in `backend/README.md`. Do not paste secrets.
+- Note the served model name you configured (for example the alias you set). The gateway and client must use that exact name.
+
+**0.6 Build the mock backend**
+A tiny FastAPI app implementing `POST /v1/chat/completions` that:
+- Accepts `model`, `messages`, `stream`, `max_tokens`, `stream_options`.
+- Returns a deterministic reply and a `usage` object with `prompt_tokens`, `completion_tokens`, `total_tokens` (approximate by word count; document that this is approximate).
+- Supports streaming with SSE chunks, and emits a final usage chunk when `stream_options.include_usage` is true.
+- Supports configurable artificial latency via env var, so load tests show queueing behavior.
+- Exposes `GET /health`.
+- Returns HTTP 429 or 500 at configurable rates, so the client's retry logic can be tested.
+
+### Prompt block for the AI (task 0.6)
+
+```text
+I'm building a small mock of an OpenAI-compatible chat completions server for testing.
+Constraints: Python 3.11+, FastAPI, uvicorn, no other heavy dependencies.
+Requirements:
+1. POST /v1/chat/completions accepting model, messages, stream (bool), max_tokens, stream_options.
+2. Non-streaming: return the OpenAI response shape including a "usage" object.
+3. Streaming: return Server-Sent Events chunks ("data: {...}\n\n") ending with "data: [DONE]".
+   If stream_options.include_usage is true, send a final chunk with the usage object
+   and an empty choices list before [DONE].
+4. Environment variables: MOCK_LATENCY_MS (per-token delay), MOCK_ERROR_RATE_429, MOCK_ERROR_RATE_500.
+5. GET /health returning {"status":"ok"}.
+6. Token counts are approximate (word count); say so in a comment and in the README.
+Also write pytest tests using FastAPI's TestClient covering: non-streaming response shape,
+streaming ends with [DONE], usage chunk present when requested.
+List any assumptions you made about the OpenAI response format.
+```
+
+### Acceptance check
+- `curl` to the real vLLM `/v1/models` lists your served model name.
+- `curl` to `/v1/chat/completions` returns a response containing `usage`.
+- The mock passes its tests and returns the same response shape.
+- Both are recorded in the README status table as `DEPLOYED-LOCAL` (vLLM) and `MOCK` plus `TESTED` (mock).
+
+### Interview talking points
+- Why pin GPUs by UUID rather than index (indices can change across reboots or when devices are added).
+- What `usage` is and why a gateway needs it.
+- Why a mock is legitimate for tests but must not be presented as the real system.
+
+### Pitfalls
+- Wrong served model name causes 404s that look like gateway bugs.
+- vLLM flags change between versions. Use the flags from your own validated doc rather than copying from the internet.
+- Binding to `0.0.0.0` publishes the model to your whole network.
+
+---
+
+## 7. Phase 1: LLM client
+
+### Goal
+A small, robust Python client for any OpenAI-compatible endpoint. This is the cleanest answer to "how would you call an LLM from Python."
+
+### Tasks
+
+**1.1 Configuration**
+- Read `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY` from environment variables (and `.env` via `python-dotenv` if you prefer).
+- Fail fast with a clear message if something is missing. Never print the key.
+
+**1.2 Basic chat call**
+- Use `httpx` (or the official `openai` SDK pointed at your base URL; decide and record why).
+- Parameters: `messages`, `temperature`, `max_tokens`, optional `top_p`.
+- Return the text and the `usage` object.
+
+**1.3 Timeouts**
+- Separate connect and read timeouts. For streaming, the read timeout applies between chunks, not for the whole response; explain this to yourself.
+
+**1.4 Retries with backoff**
+- Retry on: 429, 500, 502, 503, 504, and connection errors.
+- Do not retry on: 400, 401, 403, 404 (they will not fix themselves).
+- Exponential backoff with jitter; honor the `Retry-After` header on 429 if present.
+- Cap total attempts and total elapsed time.
+- Streaming caveat: once tokens have been delivered to the caller you cannot transparently retry the whole call. Decide and document the behavior (usually: only retry before the first chunk).
+
+**1.5 Streaming**
+- Parse SSE lines, ignore keep-alive comments, stop at `[DONE]`.
+- Yield text deltas as they arrive.
+- Request usage in streaming with `stream_options: {"include_usage": true}` and capture the final usage chunk.
+
+**1.6 Basic observability**
+- Log request ID, latency, time to first token, tokens in and out.
+- Make time to first token a returned field, since you will use it in load tests.
+
+**1.7 Tests**
+- Use the mock to test: success, 429 then success, 500 then success, persistent failure raising a clear error, streaming ordering, usage capture.
+
+### Prompt block for the AI
+
+```text
+Write a Python client for an OpenAI-compatible /v1/chat/completions endpoint.
+Constraints: Python 3.11+, httpx only (no openai SDK), type hints, small and readable.
+Features:
+- Config from env vars LLM_BASE_URL, LLM_MODEL, LLM_API_KEY; clear error if missing; never log the key.
+- chat(messages, **params) -> (text, usage, timings) where timings includes total latency and time to first token if streaming.
+- stream(messages, **params) generator yielding text deltas; requests stream_options include_usage and exposes final usage.
+- Separate connect/read timeouts.
+- Retries with exponential backoff and jitter on 429/5xx/connection errors; respect Retry-After; no retry on 4xx other than 429.
+- For streaming, only retry before the first byte of the response body was yielded to the caller.
+Also write pytest tests against a local fake server (or respx) covering retry, no-retry-on-400, streaming order, and usage capture.
+Explain any design decision where there are two reasonable choices.
+```
+
+### Acceptance check
+- A real streamed answer prints tokens progressively against your vLLM.
+- Tests pass, including the injected 429 case.
+- A short `client/README.md` shows the three commands to run it.
+
+### Interview talking points
+- OpenAI-compatible means: same endpoint paths, request and response JSON, streaming format. It does not mean same model behavior or full parameter support.
+- Why a browser should call your backend and not the model provider directly: key exposure, no central quota or metering, CORS, abuse risk.
+- How a React frontend gets streamed output: backend relays SSE (or a fetch stream) to the browser; the browser reads the stream and appends deltas.
+- What to do on 429: back off, honor `Retry-After`, avoid retry storms, consider queueing.
+
+### Pitfalls
+- Retrying non-idempotent calls blindly (chat completions are usually safe to retry, but not after partial delivery).
+- Treating the read timeout as total time for streaming responses.
+- Forgetting that some servers omit `usage` in streaming unless asked.
+
+---
+
+## 8. Phase 2: Multi-tenant gateway
+
+This is the centerpiece. It is the part of your build that maps most directly onto what an inference platform team does: shared GPU, many users, fair allocation, token-based metering.
+
+### Goal
+A FastAPI service in front of the backend that authenticates callers, maps them to tenants, enforces limits and quotas, meters tokens, and exposes usage and metrics.
+
+### Design decisions to make and record (docs/decisions)
+
+| Decision | Options | Pros | Cons |
+|---|---|---|---|
+| Tenant config | YAML file / SQLite table / environment | YAML: simple and reviewable. SQLite: runtime changes. Env: trivial | YAML needs reload. SQLite adds schema. Env does not scale |
+| Rate limiting | In-memory token bucket / Redis | In-memory: no dependencies, fast. Redis: shared across replicas | In-memory breaks with multiple gateway replicas. Redis adds a service |
+| Usage store | SQLite / Postgres / Prometheus only | SQLite: zero setup, durable. Postgres: concurrent, production-like. Prometheus only: not durable or exact | SQLite single-writer. Postgres is heavier. Prometheus counters reset on restart and are not billing-grade |
+| Proxy method | `httpx` streaming relay / reverse proxy (nginx/Envoy) | Relay in Python: can parse usage, full control. Reverse proxy: faster, battle-tested | Python relay is slower and you own the bugs. Proxy cannot count tokens without extra work |
+
+Recommended for the demo: YAML tenants, in-memory token bucket, SQLite usage store, httpx relay. Record in the decision notes that multiple replicas need Redis (or equivalent), which is an honest limitation to state.
+
+### Tasks
+
+**2.1 Skeleton and pass-through**
+- FastAPI app with `POST /v1/chat/completions` that forwards the body to `BACKEND_URL` and returns the response.
+- Support `stream: true` by relaying the SSE stream chunk by chunk without buffering the whole response.
+- Preserve status codes and error bodies from the backend.
+- Add `GET /health` (liveness) and `GET /ready` (readiness; checks backend reachability). You will need both in Kubernetes.
+
+**2.2 Authentication**
+- Read `Authorization: Bearer <key>`.
+- Look up the key in the tenant config. Store only hashes of keys (for example SHA-256) in the config file, never raw keys. Compare hashes in constant time.
+- Unknown or missing key returns 401 with an OpenAI-style error body.
+- Attach the tenant ID to the request context.
+
+**2.3 Rate limiting**
+- Per tenant requests per minute using a token bucket.
+- Returns 429 with a `Retry-After` header when exceeded.
+- Config per tenant: `rpm`, `burst`.
+
+**2.4 Token quota**
+- Per tenant daily (or rolling window) token budget, with separate counters for input and output tokens or a combined budget; decide and document.
+- Admission check before forwarding: if the quota is already exhausted, return 429 (or 402/403 by your policy; pick one and document it).
+- Problem to think about: you do not know the output tokens until after the response. Options: reject when usage so far is above the budget (soft limit, may overshoot by one request), or reserve `max_tokens` up front and refund the difference afterward (strict, more complex). Implement the soft limit first; document the overshoot; mention the reservation approach in the interview as an improvement.
+
+**2.5 Token metering**
+- Non-streaming: read `usage` from the JSON response.
+- Streaming: inject `stream_options.include_usage = true` into the forwarded request if the client did not set it, relay chunks to the client, and capture the final usage chunk. If you added the option yourself, decide whether to strip the extra usage chunk from what the client receives (strict compatibility) or pass it through (simpler). Document which.
+- Fallback if usage is missing (client disconnect, backend omitted it): estimate and mark the record `estimated=true`. Never silently drop usage.
+- Write one record per request: timestamp, tenant, request ID, model, prompt tokens, completion tokens, total, latency, time to first token, status, estimated flag.
+
+**2.6 Usage API**
+- `GET /usage?tenant=<id>&since=<ts>` returns aggregated counts.
+- Protect with a separate admin key. Tenants can read only their own usage.
+
+**2.7 Request IDs and structured logs**
+- Generate an ID per request, pass it to the backend as a header, return it to the client, include it in every log line.
+- JSON logs with tenant, status, latency, tokens. No prompt bodies in logs by default (privacy), with a debug flag to enable.
+
+**2.8 Client disconnect handling**
+- If the client disconnects mid-stream, cancel the backend request. Otherwise the GPU keeps generating for nobody. This is a real production concern and an excellent interview detail.
+
+**2.9 Tests**
+- Auth: missing, wrong, valid.
+- Rate limit: burst passes, next request gets 429 with `Retry-After`; another tenant unaffected.
+- Quota: exhausted tenant blocked; others unaffected.
+- Metering: usage from non-streaming and streaming matches the mock's known counts; estimated flag set when usage missing.
+- Disconnect: backend request cancelled (assert via the mock).
+
+### Prompt blocks for the AI
+
+Task 2.1 and 2.2:
+```text
+Build a FastAPI gateway that proxies POST /v1/chat/completions to BACKEND_URL (env var).
+Requirements:
+- Support stream=true by relaying SSE chunks without buffering the whole body (httpx.AsyncClient.stream).
+- Preserve backend status codes and error bodies.
+- GET /health (always 200) and GET /ready (200 only if the backend /health or /v1/models responds).
+- Auth via Authorization: Bearer <key>. Tenant config in tenants.yaml containing SHA-256 hashes of keys, not raw keys.
+  Use hmac.compare_digest. Unknown key -> 401 with an OpenAI-style error JSON.
+- Add a request ID (uuid4) to logs, forwarded request headers, and the response header X-Request-ID.
+Keep the code in small modules (app.py, auth.py). Include pytest tests using the mock backend.
+Explain how you handle a client disconnecting mid-stream.
+```
+
+Task 2.3 and 2.4:
+```text
+Add per-tenant rate limiting (token bucket, in memory) and a daily token quota to the gateway.
+- tenants.yaml has rpm, burst, daily_token_budget per tenant.
+- Exceeding rpm returns 429 with Retry-After in seconds.
+- Quota check happens before forwarding, using tokens recorded so far today.
+- This is a soft limit that can overshoot by one request; document this in a docstring.
+- Make time injectable so tests do not sleep.
+Write tests proving tenant A being limited does not affect tenant B.
+List the concurrency risks of the in-memory design and how they would change with multiple replicas.
+```
+
+Task 2.5:
+```text
+Add token metering to the gateway.
+- Non-streaming: read usage from the JSON response.
+- Streaming: if the client did not set stream_options.include_usage, add it to the forwarded request,
+  relay chunks, capture the final usage chunk, and do not forward the extra usage-only chunk to the client
+  if the client did not ask for it.
+- If usage is unavailable, estimate tokens (document the method) and set estimated=true.
+- Store one row per request in SQLite (aiosqlite or sqlite3 with a thread-safe wrapper).
+- Add GET /usage with admin auth, aggregated per tenant and per day.
+Include tests for streaming and non-streaming usage matching the mock's counts.
+```
+
+### Acceptance check (demo this)
+1. Two tenants, `alpha` and `beta`, with different limits.
+2. Send requests as `alpha` until the limit trips: 429 with `Retry-After`. `beta` is unaffected during the same time.
+3. Send a streaming request; `/usage` shows the correct token counts afterward.
+4. Disconnect a streaming client midway; the backend request is cancelled.
+5. `pytest` is green.
+
+### Interview talking points
+- Why token metering is a better unit than request counts for LLMs: cost scales with tokens, and requests vary from a few tokens to many thousands.
+- Soft vs strict quota enforcement and the reservation strategy.
+- In-memory limiter vs distributed limiter, and what changes with replicas.
+- Why the gateway is not "the platform": it handles identity and policy. Scheduling, GPU allocation, and model lifecycle live elsewhere.
+- Prompts in logs are sensitive data. State your default.
+
+### Pitfalls
+- Buffering the whole streaming response defeats streaming and inflates memory.
+- Counting tokens by characters or words as the primary method; use the backend's usage.
+- Logging full prompts.
+- Forgetting to cancel the backend request on client disconnect.
+- SQLite write contention under load; batch writes or use a queue if the load test shows it.
+
+---
+
+## 9. Phase 3: Metrics, dashboards, load testing
+
+### Goal
+Observable system plus measured performance behavior under concurrency. This turns "I built a proxy" into "I can tell you where the bottleneck is."
+
+### Tasks
+
+**3.1 Look at vLLM's own metrics first**
+- `curl localhost:8000/metrics` against your running vLLM.
+- Find the series for: running requests, waiting requests, KV-cache usage, time to first token, time per output token, end-to-end latency, prompt and generation token counters.
+- Metric names differ across vLLM versions (for example the KV-cache usage gauge has been renamed across releases). Do not assume names from memory or from this file; copy the names from your own `/metrics` output into `docs/metrics-inventory.md`.
+
+**3.2 Gateway metrics**
+Add with `prometheus_client`:
+- `gateway_requests_total{tenant,status}` counter
+- `gateway_request_duration_seconds{tenant}` histogram
+- `gateway_ttft_seconds{tenant}` histogram (streaming)
+- `gateway_tokens_total{tenant,direction}` counter (`prompt` / `completion`)
+- `gateway_rate_limited_total{tenant,reason}` counter
+- `gateway_inflight_requests{tenant}` gauge
+
+Cardinality warning: tenant labels are fine at a handful of tenants. Never label by request ID or user prompt. Mention cardinality in the interview.
+
+**3.3 Prometheus and Grafana in Podman**
+- Prometheus config scraping the gateway `/metrics` and vLLM `/metrics`.
+- Grafana with Prometheus as a data source (provision via files so it is reproducible).
+- Run both in rootful Podman consistent with your existing setup, on a Podman network shared with the gateway (or use host networking carefully and record why).
+- Reversibility: put everything in a single compose-style script or `podman play kube` YAML, plus a teardown script that removes containers, network, and volumes.
+
+**3.4 Dashboard**
+One dashboard with panels:
+- Request rate by tenant
+- Error rate by status
+- p50/p95 end-to-end latency
+- p50/p95 time to first token
+- Tokens per second by tenant
+- vLLM running vs waiting requests
+- vLLM KV-cache usage
+- Rate-limited requests by tenant
+
+Export the dashboard JSON into `observability/grafana/dashboards/`.
+
+**3.5 One alert rule**
+Example conditions (pick one, write it with Prometheus rule syntax, and test it):
+- vLLM waiting requests above N for 2 minutes (sustained queue growth).
+- Gateway 5xx ratio above X% for 5 minutes.
+Explain what you would do when it fires. Alerting rules without a response plan are decoration.
+
+**3.6 Load generator**
+- `asyncio` + `httpx`, or `locust`. Pick one and record why.
+- Scenarios (in `scenarios.yaml`): prompt length (short/medium/long), output length, concurrency levels, tenant mix, streaming on/off.
+- Record per request: tenant, status, TTFT, total latency, prompt tokens, completion tokens, tokens/sec.
+- Output CSV + a summary table (p50, p95, p99, error rate, aggregate tokens/sec).
+- Warm up the model before measuring and exclude warmup from results. Run each scenario several times and report spread.
+
+**3.7 Experiments to run and write up**
+1. **Concurrency sweep:** 1, 2, 4, 8, 16, 32 concurrent clients. Plot aggregate tokens/sec and p95 latency against concurrency. Expect throughput to rise then plateau while latency grows; find the knee.
+2. **Max sequences:** restart vLLM with different `--max-num-seqs` values and repeat the sweep at fixed concurrency. Record how queueing changes. Note this changes your running service, so restore the original flags afterward and record them.
+3. **Prompt length:** compare short vs long prompts at fixed concurrency to show prefill cost and KV-cache pressure.
+4. **Noisy neighbor:** tenant `noisy` floods; tenant `normal` sends light traffic. Run with limits off and with limits on. Compare `normal`'s p95 and error rate. This is your fairness demo.
+5. **Streaming vs non-streaming** overhead through the gateway (compare to calling vLLM directly to measure the gateway's own added latency).
+6. **Gateway overhead:** same load directly against vLLM and through the gateway; the difference is your proxy cost.
+
+Write findings in `docs/measurements.md`: setup, commands, raw numbers, one chart per experiment, and a "what this does and does not show" paragraph for each.
+
+### Prompt blocks for the AI
+
+```text
+Add Prometheus metrics to my FastAPI gateway using prometheus_client:
+counters for requests by tenant and status, tokens by tenant and direction, rate-limited events by tenant and reason;
+histograms for end-to-end latency and time-to-first-token per tenant (choose sensible buckets for LLM latency in seconds);
+a gauge for in-flight requests per tenant. Expose /metrics.
+Explain label cardinality risks and confirm none of my labels are unbounded.
+```
+
+```text
+Write prometheus.yml scraping two targets (gateway:9000/metrics and vllm:8000/metrics), a Grafana provisioning
+setup (datasource + dashboard provider), and a Podman script that starts Prometheus and Grafana on a shared network
+with named volumes, plus a teardown script that removes everything it created. Rootful Podman. Bind UIs to 127.0.0.1.
+```
+
+```text
+Write an asyncio+httpx load generator for an OpenAI-compatible chat endpoint.
+Inputs from scenarios.yaml: concurrency, duration or request count, prompt length tokens (approximate),
+max_tokens, stream bool, tenant keys with weights.
+Output a CSV with per-request timings (TTFT, total latency, tokens in/out, status) and print a summary
+with p50/p95/p99, error rate, and aggregate tokens per second. Include a warmup phase excluded from stats.
+Explain how you avoid coordinated omission or, if you don't, what bias that introduces.
+```
+
+### Acceptance check
+- Dashboard shows live data during a load run.
+- Alert fires during a deliberate overload and clears after.
+- `docs/measurements.md` contains at least the concurrency sweep and the noisy-neighbor experiment with numbers and plots.
+- Teardown script removes all observability containers.
+
+### Interview talking points
+- Metrics vs logs vs traces: metrics for aggregated trends and alerting, logs for individual events, traces for following one request across services.
+- TTFT mostly reflects queueing plus prefill; inter-token latency reflects decode speed. Different bottlenecks.
+- Why decode is typically memory-bandwidth-bound and prefill compute-bound (state it as the general pattern, not an absolute).
+- KV-cache capacity limits concurrency and context length; when it is full, requests queue or get preempted.
+- What your sweep showed: where throughput plateaued and why you think so, with the caveat that you tested one GPU and one model.
+
+### Pitfalls
+- Measuring while another process uses the GPU.
+- Reporting averages instead of percentiles.
+- Not excluding warmup.
+- Closed-loop load generators understate latency during stalls (coordinated omission). Mention it even if you do not fully correct for it.
+- Changing several variables between runs.
+
+---
+
+## 10. Phase 4: RAG pipeline and evaluation
+
+### Goal
+A traceable, tenant-aware RAG pipeline with measured retrieval quality. Not a notebook demo: separate ingestion from query time, store provenance, and evaluate.
+
+### Design decisions to make and record
+
+| Decision | Options | Pros | Cons |
+|---|---|---|---|
+| Extraction | Docling / PyMuPDF text only / OCR-heavy tools | Docling: layout, tables, reading order, structured output. PyMuPDF: fast, simple. OCR tools: needed for scans | Docling is heavier and slower. PyMuPDF loses structure. OCR is slow and error-prone |
+| Chunking | Fixed size with overlap / structure-aware (by heading) / hybrid | Fixed: simple baseline. Structure-aware: keeps sections coherent. Hybrid: coherent plus size cap | Fixed cuts across sections. Structure-aware chunks can be uneven. Hybrid is more code |
+| Embedding model | Small local model / larger local model / hosted API | Small: fast, cheap, CPU friendly. Larger: better quality. Hosted: easy | Small: weaker on hard queries. Larger: VRAM and latency. Hosted: cost, data leaves your machine |
+| Vector store | Qdrant / pgvector | Qdrant: built for vectors, filtering, simple local run. pgvector: one database for everything | Qdrant is another service. pgvector tuning and scale limits are different |
+| Retrieval | Dense only / hybrid (dense + keyword) / rerank | Dense: simple. Hybrid: better on exact terms and identifiers. Rerank: improves precision | Hybrid needs a sparse index. Rerank adds latency and a model |
+
+Choose the simplest option that you can justify, record why, and plan one comparison (chunk size, and optionally Qdrant vs pgvector).
+
+Embedding model compatibility rule: the same model (and the same preprocessing, including any query or passage prefixes the model requires) must be used for documents and queries. Changing the model means re-embedding everything. Check the model card for the required prefixes and the maximum input length, and confirm the licence is acceptable for your use.
+
+### Tasks
+
+**4.1 Sample corpus**
+- Collect 5 to 10 public documents you may redistribute (open reports, standards, public documentation as PDFs). Mix: a text-heavy PDF, one with tables, one with multiple columns, optionally one scanned page to show OCR limits.
+- Put them in `rag/data/sample_pdfs/` with a `SOURCES.md` listing origin and licence.
+
+**4.2 Extraction experiment**
+- Run Docling on all files. Save structured output (Markdown or JSON) per document.
+- Inspect: headings preserved, tables intact, reading order correct, text missing, header/footer noise.
+- Compare against a plain text extractor on at least two documents. Write `rag/extraction-notes.md` with concrete failures and how each would harm retrieval (for example a table flattened into unreadable text means numeric questions fail).
+- Verify the current Docling API against its documentation before using the AI's code; its interfaces change.
+
+**4.3 Chunking**
+- Implement a fixed-size chunker with overlap (baseline) and a structure-aware chunker that splits on headings and enforces a maximum size.
+- Each chunk carries metadata: `doc_id`, `source_path`, `section_path` (heading trail), `page` if available, `chunk_index`, `tenant`.
+- Unit tests: no empty chunks, overlap correct, maximum size respected, metadata present, deterministic IDs (hash of doc + position + text) so re-ingestion updates rather than duplicates.
+
+**4.4 Embeddings**
+- Embed chunks in batches. Record model name, vector dimension, normalization, and batch throughput.
+- Run on CPU or a small share of GPU. Check free VRAM before running next to a vLLM instance configured for a high memory fraction.
+
+**4.5 Qdrant**
+- Run Qdrant in Podman with a named volume, bound to localhost.
+- Create a collection with the correct vector size and distance (cosine is the usual choice for normalized text embeddings).
+- Store payload: all metadata above plus the chunk text.
+- Create payload indexes for fields you filter on (`tenant`, `doc_id`).
+- Idempotent upsert using deterministic IDs.
+- Incremental ingestion: skip documents whose content hash is unchanged, re-ingest changed ones and delete removed ones. This mirrors what your BookStack/OIKB sync does, and you can say so.
+
+**4.6 Retrieval**
+- Embed the query with the same model (and required prefix).
+- Top-k search with a mandatory tenant filter applied in the query, not after the fact.
+- Return text, scores, and metadata.
+- Optional: hybrid retrieval and a reranker, behind a flag, measured against the baseline.
+
+**4.7 Grounded answering**
+- Build a prompt that includes numbered passages and instructs the model to answer only from them, cite passage numbers, and say when the context is insufficient.
+- Send the generation request through your gateway so RAG usage is metered per tenant.
+- Return answer plus the cited sources (doc, section, page).
+- Handle empty retrieval explicitly (do not call the model with an empty context and let it improvise).
+
+**4.8 Tenant isolation test**
+- Ingest documents under tenant A and tenant B.
+- Prove a query as A never returns B's chunks, including adversarial cases (query text naming B's documents).
+- The filter must be enforced server-side in your retrieval function, never trusted from client input.
+
+**4.9 Evaluation**
+- Write 20 to 30 questions in `rag/eval/questions.jsonl`: question, expected document(s), expected section or page where possible, an expected short answer, and a category (lookup, table, multi-section, unanswerable).
+- Include at least 3 unanswerable questions; the system should abstain.
+- Retrieval metrics: recall@k (k = 1, 3, 5, 10) at the document level and chunk level, plus MRR.
+- Answer checks: citation present, cited passage actually contains the support (check manually on a sample, or use an LLM judge and say clearly that a judge is itself fallible, and calibrate it against your manual labels on a subset).
+- Compare at least two chunking configurations on the same questions. Write a results table.
+- Record failures. For each miss, classify the cause: extraction, chunking, embedding, query phrasing, or genuinely ambiguous. Failure analysis is more valuable than the headline number.
+
+**4.10 Optional comparison: pgvector**
+- Same chunks and embeddings in PostgreSQL with pgvector (Podman).
+- Compare: setup effort, filtered search behavior, query latency at your corpus size, index options (HNSW/IVF), operational story.
+- Do not generalize beyond your tiny corpus. State that the result applies to your size only. Remember pgvector can store and search embeddings; a dedicated vector DB is a trade-off decision, not a necessity.
+
+### Prompt blocks for the AI
+
+```text
+Using Docling (check the current documentation and tell me which version/API you're targeting),
+write rag/ingest.py that converts each PDF in a folder to structured output and saves Markdown + JSON per file.
+Then write rag/chunking.py with two chunkers: fixed-size with overlap, and structure-aware (split on headings, cap at N tokens).
+Each chunk must have metadata doc_id, source_path, section_path, page (if available), chunk_index, tenant, and a deterministic id
+(hash of doc_id, chunk_index, text). Include pytest tests for size limits, overlap, metadata, and deterministic ids.
+State where you're uncertain about the Docling API.
+```
+
+```text
+Write rag/embed.py and rag/retrieve.py using Qdrant (qdrant-client) and a sentence-embedding model I will name later.
+Requirements: batch embedding, normalized vectors, cosine distance, payload indexes on tenant and doc_id,
+idempotent upserts by deterministic id, and a search function that REQUIRES a tenant argument and applies it as a Qdrant filter.
+Include a test proving that a query for tenant A cannot return tenant B points, using an in-memory or local Qdrant.
+Also implement content-hash-based incremental ingestion: skip unchanged docs, replace changed docs, delete removed docs.
+```
+
+```text
+Write rag/answer.py: given a question and tenant, retrieve top-k chunks, build a prompt with numbered passages,
+instruct the model to answer only from the passages, cite numbers, and say "insufficient context" when unsupported.
+Call my gateway's /v1/chat/completions with the tenant's API key. If retrieval returns nothing above a score threshold,
+skip generation and return an abstention. Return answer, citations (doc, section, page), and token usage.
+```
+
+```text
+Write rag/eval/run_eval.py reading questions.jsonl (question, expected_docs, expected_section, category, answerable).
+Compute recall@1/3/5/10 and MRR at document level and chunk level, and abstention accuracy on unanswerable questions.
+Allow comparing two configurations (chunker, k, embedding model) in one run and output a markdown table plus a CSV of per-question results
+including the ranked doc ids so I can analyze failures.
+```
+
+### Acceptance check
+- Ingest, query, and cited answer work end to end.
+- Tenant isolation test passes.
+- Evaluation table exists for two chunk configurations, with failure analysis.
+- Re-running ingestion on unchanged files does nothing (and says so).
+
+### Interview talking points
+- Extraction quality is the ceiling for everything downstream.
+- Chunk size trade-off: small chunks are precise but lose context; large chunks keep context but dilute embeddings and use more of the context window.
+- Why metadata filters belong in the vector query, and why tenant filtering in a multi-tenant system must be enforced in server code.
+- Incremental ingestion with content hashes (tie this to your BookStack/OIKB sync: update only new, modified, deleted).
+- Why you evaluate retrieval separately from generation: you can tell whether a bad answer came from bad retrieval or bad generation.
+- Embedding model change means re-embedding the entire collection.
+- Honest limits: tiny corpus, small eval set, no statistical significance claims.
+
+### Pitfalls
+- Using a different query prefix or normalization than the one used for documents.
+- Measuring "it looks right" instead of recall@k against labeled questions.
+- Judging faithfulness only with an LLM judge you never calibrated.
+- Filtering by tenant after retrieval (leaks and wastes top-k slots).
+- Duplicates after re-ingestion because IDs were random.
+
+---
+
+## 11. Phase 5: Agentic RAG and tree-based retrieval
+
+Scope warning: keep both small. The goal is to be able to explain the difference with a tiny experiment, not to build an autonomous agent.
+
+### 5A. Agentic RAG prototype
+
+**Goal:** show when model-directed retrieval helps, and what it costs.
+
+**Tasks**
+- Implement a loop in `rag/agentic.py`: the model may call a `search(query)` tool, see results, and either search again or answer. Hard limits: maximum steps, maximum total tokens, per-step timeout.
+- Add query rewriting (the model rewrites the user question into one or more search queries).
+- Log every step: query, retrieved doc IDs, decision, tokens, latency.
+- Find or write 3 to 5 multi-hop questions (the answer needs facts from two sections or documents) and compare classic RAG vs agentic: answer correctness, number of model calls, total latency, total tokens.
+- Add a stop condition that detects repeated identical queries (a common loop failure).
+
+**Prompt block**
+```text
+Implement an agentic retrieval loop on top of my existing retrieve() and answer functions.
+The model can respond with either a tool call search(query) or a final answer with citations.
+Enforce: max 4 steps, max total tokens, repeat-query detection, per-step timeout, and full logging of each step.
+Use my gateway endpoint. If the backend does not support native tool calling reliably, use a strict JSON action format and validate it,
+retrying once on invalid JSON. Explain the failure modes of each approach.
+```
+
+**Acceptance check:** a side-by-side table on your multi-hop set including calls, latency, and tokens. A finding that agentic RAG did not help on some question is a valid and credible result.
+
+**Pros and cons to state**
+- Pros: handles multi-step questions, can choose among sources, can recover from a bad first query.
+- Cons: more latency and tokens, harder to debug and evaluate, can loop or wander, needs guardrails.
+- Rule of thumb: use classic RAG when the retrieval path is predictable; consider agentic retrieval when the path depends on intermediate results.
+
+### 5B. Tree-based (vectorless) retrieval experiment
+
+**Goal:** understand the idea behind hierarchical, LLM-navigated retrieval such as PageIndex-style approaches, and compare it with your vector pipeline on a long structured document.
+
+**Important caveat:** the supplied notes mention PageIndex (associated with Vectify AI) but flagged that its current implementation was not verified. Read the project's current README before making claims about it. You are building your own small experiment inspired by the idea, not reproducing their system.
+
+**Tasks**
+- Take one long structured document (a report or manual). Use Docling output to build a tree: document, chapters, sections, with a short LLM-generated summary per node (cache the summaries; indexing cost is real, record it).
+- Query time: give the model the top-level tree (titles and summaries), let it choose which branch to open, descend until it reaches leaf sections, then answer from those sections.
+- Compare with vector retrieval on the same 10 to 15 questions: correctness, number of LLM calls, latency, and whether the retrieval path is explainable.
+- Record indexing cost (calls and tokens) separately from query cost.
+
+**Prompt block**
+```text
+Using the Docling JSON/Markdown structure of one long document, build a hierarchical tree index (nodes: title, level, text span, summary).
+Generate node summaries with my gateway and cache them on disk keyed by content hash.
+Implement navigate(question): present the model with child titles+summaries at each level, ask which child(ren) to open
+(strict JSON), descend up to the leaves, and return the selected section texts with the path taken.
+Log LLM calls and tokens for indexing and for each query.
+```
+
+| Dimension | Vector retrieval | Tree-based retrieval |
+|---|---|---|
+| Mechanism | Embed chunks, nearest-neighbor search | LLM navigates a heading/summary hierarchy |
+| Strengths | Scales to large collections, cheap at query time, fast | Preserves document structure, explainable path, no embedding model needed |
+| Weaknesses | Can split context, similar-looking chunks collide, opaque scores | Query-time LLM calls (latency, cost), indexing cost, depends on good structure, weak across many documents |
+| Fits | Large searchable corpora | Long, well-structured single documents |
+
+Do not claim either is universally more accurate. Your result applies to your documents and questions only.
+
+---
+
+## 12. Phase 6: Kubernetes in a disposable cluster
+
+### Goal
+Hands-on, reversible Kubernetes experience that maps onto the concepts you will be asked about. You are deploying your gateway (with the mock backend) into a throwaway cluster, then deleting the cluster.
+
+### Reversibility plan (do this first)
+- Install `kind` and `kubectl` as single binaries into `~/.local/bin` (or a project `bin/` directory). Removing them later is deleting two files.
+- Write the teardown command before creating anything: `kind delete cluster --name aiat`.
+- Everything lives in `k8s/` as YAML. No manual `kubectl edit` that is not captured in a file.
+- Use a dedicated kube context. Before every `kubectl` command that changes things, confirm the context (`kubectl config current-context`). Applying manifests to the wrong cluster is the classic mistake.
+
+### Cluster tool choice
+
+| Option | Pros | Cons |
+|---|---|---|
+| kind | Fast, multi-node possible, entire cluster is containers, easy delete | Needs a container runtime; Podman support is experimental and varies by version; no real GPU |
+| minikube | Mature, many drivers including Podman, addons (metrics-server, ingress) | Heavier, single-node by default |
+| k3d / k3s | Very light, quick | Different defaults from upstream in places; k3d is Docker-oriented |
+
+Your machine uses rootful Podman. kind can use Podman as its provider (set `KIND_EXPERIMENTAL_PROVIDER=podman`, run with the privileges your Podman setup needs). Check the current kind documentation for Podman support and any cgroup requirements, because this has changed across versions. If kind fights you for more than about an hour, switch to minikube with the Podman driver rather than burning the whole phase on tooling.
+
+### Tasks
+
+**6.1 Container images**
+- Write `gateway/Dockerfile` and `backend/mock_backend/Dockerfile`: slim base image, non-root user, pinned dependencies, no secrets baked in, a healthcheck or proper `/health` endpoint.
+- Build with Podman. Test both with `podman run` and with the compose-style script before touching Kubernetes.
+- Loading images into kind: with Podman, save the image to an archive and load it (`podman save` then `kind load image-archive`), or push to a local registry. Use explicit tags (not `latest`) and `imagePullPolicy: IfNotPresent` or `Never` so the cluster does not try to pull a local-only image.
+
+**6.2 Cluster and namespaces**
+- `k8s/kind-config.yaml`: one control plane plus one or two workers (so scheduling and scaling are visible), port mappings only if you choose Ingress.
+- Create namespaces: `platform` (gateway, backend) and one per tenant (`tenant-alpha`, `tenant-beta`) for the quota exercise.
+
+**6.3 Core manifests (`k8s/base/`)**
+- `Deployment` for the mock backend and for the gateway (2 replicas for the gateway).
+- `Service` (ClusterIP) for each.
+- `ConfigMap` for non-secret config (backend URL, limits file).
+- `Secret` for the admin key and tenant key hashes. Commit only an example Secret with fake values; create the real one from a local file excluded from Git. Explain that Kubernetes Secrets are base64-encoded, not encrypted by default.
+- Resources: `requests` and `limits` on every container. Know the difference: requests drive scheduling, limits cap usage (CPU is throttled, memory over the limit gets OOM-killed).
+- Probes: `readinessProbe` on `/ready`, `livenessProbe` on `/health`, optionally `startupProbe`. Demonstrate readiness: make the backend unreachable and show the gateway pods leave the Service endpoints without being restarted.
+- `securityContext`: run as non-root, drop capabilities, read-only root filesystem where possible.
+
+**6.4 Reaching the service**
+- Start with `kubectl port-forward`. Then, optionally, an Ingress controller (adds setup time; worth it only if you want the Ingress talking point demonstrated).
+- Run your load generator against the cluster and watch the pods.
+
+**6.5 Scaling**
+- Install `metrics-server` (on kind it typically needs `--kubelet-insecure-tls`; record this as a local-only workaround, never something to recommend for production).
+- `HorizontalPodAutoscaler` on CPU for the gateway. Generate load, watch replicas rise, stop load, watch them fall (scale-down has a stabilization delay by design).
+- Know the limit of the approach: CPU is a poor autoscaling signal for an LLM server whose bottleneck is the GPU and queue depth. Better signals are queue length, requests in flight, or tokens per second via custom metrics (for example KEDA or the Prometheus adapter). Say this; do not claim you implemented it unless you did.
+
+**6.6 Multi-tenancy primitives**
+- `ResourceQuota` per tenant namespace (CPU, memory, number of pods; for GPUs the extended resource quota form, as design only).
+- `LimitRange` for default requests and limits.
+- Demonstrate a quota rejecting an over-allocation.
+- `NetworkPolicy`: default-deny plus an allow rule from the gateway. Caveat: NetworkPolicy is enforced by the CNI plugin; check whether your cluster's CNI enforces it before claiming isolation, and test it with a pod that should be blocked.
+- RBAC: a `Role` and `RoleBinding` limiting a service account to its namespace. Explain least privilege.
+- State clearly that namespaces plus quotas give soft multi-tenancy, not strong isolation; node-level or cluster-level isolation is a separate decision.
+
+**6.7 Rollouts**
+- Change the image tag, apply, and watch a rolling update with `maxUnavailable: 0` and `maxSurge: 1`. Run the load generator throughout and show zero failed requests.
+- Break the new version deliberately (failing readiness probe) and show the rollout stalling while old pods keep serving. Then `kubectl rollout undo`.
+- Mention `PodDisruptionBudget` for voluntary disruptions.
+- LLM-specific caveat: a real model server can take minutes to load weights, so readiness and startup probes need long enough windows, and rolling updates may need extra GPU capacity to run old and new side by side (or an accepted brief reduction).
+
+**6.8 Debugging drills (practice each once)**
+- Pod stuck `Pending` (insufficient resources, bad nodeSelector): `kubectl describe pod`.
+- `CrashLoopBackOff`: `kubectl logs --previous`.
+- `ImagePullBackOff`: wrong tag or local image not loaded into the cluster.
+- Service with no endpoints: label selector mismatch or failing readiness.
+- `OOMKilled`: memory limit too low.
+Write a one-line cause and fix for each in `k8s/README.md`. These are standard interview questions.
+
+**6.9 Cleanup**
+- `scripts/cleanup_local.sh` deletes the cluster, removes loaded images and local build artifacts if you want, and prints what it removed.
+- Verify with `kind get clusters` and `podman ps -a`.
+
+### Prompt blocks for the AI
+
+```text
+Write production-style but minimal Kubernetes manifests for a FastAPI gateway (2 replicas) and a mock backend (1 replica) in namespace "platform".
+Include: Deployment, Service (ClusterIP), ConfigMap, a Secret example with placeholder values, requests/limits, readinessProbe on /ready,
+livenessProbe on /health, securityContext (non-root, no privilege escalation, drop ALL capabilities, read-only root fs if feasible),
+rollingUpdate with maxUnavailable 0 and maxSurge 1. Use explicit image tags and imagePullPolicy IfNotPresent.
+For each non-obvious field, add a one-line YAML comment explaining why it is set.
+```
+
+```text
+I use rootful Podman and want a disposable local Kubernetes cluster. Give me the exact steps to create a kind cluster with the Podman provider
+(check current kind docs and tell me which version assumptions you make), load two locally built images, deploy, port-forward, and tear everything down.
+Also give an alternative with minikube + Podman driver. Mark anything that depends on version or kernel/cgroup configuration.
+```
+
+```text
+Write ResourceQuota, LimitRange, a default-deny NetworkPolicy plus an allow-from-gateway policy, and a namespaced Role/RoleBinding
+for namespaces tenant-alpha and tenant-beta. Then write a short test plan with kubectl commands that prove each control works
+(quota rejects an over-request, blocked pod cannot connect, allowed pod can) and note which controls depend on the CNI plugin.
+```
+
+### Acceptance check
+- Gateway reachable through the cluster; load test runs against it.
+- HPA scaled up and down.
+- Zero-failure rolling update and a demonstrated rollback.
+- Quota rejection demonstrated.
+- One debugging drill per failure type recorded.
+- Cluster deleted; verified.
+
+### Interview talking points
+- Pod vs Deployment vs Service vs Ingress, in your own words with your own manifests.
+- Requests vs limits and what happens on overuse (CPU throttled, memory OOM-killed).
+- Readiness vs liveness vs startup probes and why a wrong liveness probe on a slow-loading model causes restart loops.
+- Why CPU-based autoscaling is a weak fit for GPU inference and what you would use instead.
+- Soft multi-tenancy (namespaces, quotas, RBAC, network policy) vs hard isolation.
+- Declarative model: you describe desired state and controllers reconcile toward it.
+
+### Pitfalls
+- Applying to the wrong context.
+- Local image not available inside the cluster nodes.
+- Liveness probe too aggressive.
+- Treating `kubectl port-forward` as production access.
+- Claiming network isolation without testing the CNI enforces it.
+
+---
+
+## 13. Phase 7: KServe and GPU scheduling
+
+### Honesty rule
+You have one workstation GPU and a disposable local cluster. Real GPU scheduling inside Kubernetes is likely out of reach in the time available. The deliverable here is a **correct design**, plus a **real KServe install only if it works without heroics**. Label accordingly: `DEPLOYED-LOCAL` only if you actually ran it, otherwise `DESIGN ONLY`.
+
+### 7A. KServe
+
+**Understand first (READ and UNDERSTOOD before attempting installs)**
+- KServe provides a Kubernetes-native way to declare model serving through the `InferenceService` custom resource, plus runtimes (`ServingRuntime` / `ClusterServingRuntime`) that define how a model format is served.
+- It handles model lifecycle concerns: deployment, scaling, rollout strategy, and routing, and it supports different deployment modes. A lighter "raw deployment" style avoids the heavier serverless dependencies; check the current KServe docs for the mode names and prerequisites of the version you use.
+- It does not do the inference itself. A runtime such as vLLM does.
+- Separation of concerns to be able to say in one breath: Kubernetes orchestrates containers, KServe manages model-serving resources on top of Kubernetes, vLLM executes the LLM inference inside the pod.
+
+**Tasks**
+- Read the KServe quickstart and the section on serving LLMs with a vLLM-backed runtime. Note the prerequisites (for example certificate management) and the supported install modes for the current release.
+- Attempt an install on your `kind` cluster using the lightest supported mode. Time-box it (about 90 minutes). If it does not come up, stop, write the failure down, and fall back to design only.
+- If it installs: deploy an `InferenceService` that serves something small (a tiny model on CPU, or a custom container that implements your mock backend through a custom `ServingRuntime`). Send a request through it. Record what you had to configure.
+- If it does not: write the manifests you would apply (`ServingRuntime` using the vLLM image, `InferenceService` with model URI, resource limits including `nvidia.com/gpu`, scaling bounds), mark them `DESIGN ONLY`, and write down which fields you are unsure about.
+
+**What to compare in `docs/decisions/0007-kserve-vs-plain-deployment.md`**
+
+| Approach | Pros | Cons |
+|---|---|---|
+| Plain Deployment + Service (what you built) | Simple, transparent, fewer moving parts | You hand-build model lifecycle, rollout, scaling logic, per-model conventions |
+| KServe InferenceService | Standard model-serving API, built-in rollout and scaling concepts, runtime abstraction, fits a multi-model platform | Extra control-plane components and prerequisites, more concepts, upgrade burden, may be overkill for one model |
+| Raw vLLM on a bare node (your current Podman setup) | Maximum control and performance tuning, nothing in the way | No orchestration, no multi-tenant story, manual everything |
+
+**Prompt block**
+```text
+Explain KServe's InferenceService and ServingRuntime resources and write example manifests that serve an LLM with a vLLM-based runtime.
+Do not assume field names from memory: tell me which KServe version you are targeting and which docs pages each field comes from,
+and mark every field you are not certain exists in that version. Include resource limits with nvidia.com/gpu, min/max replicas,
+and a readiness expectation suited to slow model loading. Keep this as a DESIGN ONLY example.
+```
+
+### 7B. GPU scheduling and sharing in Kubernetes (design and discussion)
+
+**How GPUs reach pods (understand)**
+- Nodes need the NVIDIA driver and container toolkit. A device plugin (installed directly or through the NVIDIA GPU Operator) advertises GPUs to the kubelet as the extended resource `nvidia.com/gpu`.
+- A pod requests GPUs in `resources.limits` (extended resources are integers, no fractions by default). The scheduler places the pod on a node with free GPU capacity.
+- Mapping to what you already do: your `--gpus 'device=GPU-<uuid>'` pinning in Podman is the manual equivalent of what the device plugin and scheduler automate.
+
+**Sharing options (write a pros/cons table and know the vocabulary)**
+
+| Option | Mechanism | Pros | Cons |
+|---|---|---|---|
+| One model per GPU | Whole-GPU allocation | Simple, predictable, no interference | Poor utilization for small models |
+| Tensor parallelism | One model split across several GPUs | Fits models larger than one GPU, more memory for KV cache | Interconnect sensitivity, communication overhead, needs multiple GPUs |
+| Time-slicing | GPU shared by taking turns | Easy to enable, increases apparent capacity | No memory or fault isolation, unpredictable latency, not true partitioning |
+| MIG | Hardware partitions with isolated memory and compute | Strong isolation, predictable QoS | Only on supported GPUs, fixed partition shapes, reconfiguration overhead |
+| Co-hosting in one vLLM process (multiple tenants share one model) | Gateway multiplexes tenants onto one model server | Best utilization, one weight copy in memory | Shared queue means noisy-neighbor risk; needs admission control and fairness |
+
+Your hardware: check NVIDIA's documentation and `nvidia-smi` for whether your exact card supports MIG. Do not assume it does or does not.
+
+For LLM serving specifically, mention that sharing one model server across tenants (continuous batching) is usually more efficient than one GPU slice per tenant, because weights are loaded once and the batcher fills the GPU; the price is that fairness must be enforced above the server (your gateway, queueing, priorities).
+
+**Tasks**
+- Write `k8s/gpu/` containing: a pod spec requesting `nvidia.com/gpu: 1`, a note describing the device plugin/GPU Operator install, and a time-slicing config example. Mark all `DESIGN ONLY`.
+- Write `docs/decisions/0008-gpu-sharing.md` with the table above filled in for a hypothetical "three teams share two GPUs" scenario and your recommendation.
+
+### 7C. HPC versus online inference (write a one-page note)
+
+| Aspect | HPC batch (for example Slurm) | Online inference service |
+|---|---|---|
+| Lifetime | Jobs start and finish | Runs continuously |
+| Scheduling | Queue, priorities, fair-share, backfill, allocations of nodes or GPUs for a time limit | Autoscaling on demand signals, always-on baseline capacity |
+| Goal | Throughput and utilization | Latency, availability |
+| Interface | Submit a job script | HTTP API |
+| Failure model | Re-run the job | Must serve through failures |
+
+Know the Slurm vocabulary (jobs, partitions, `sbatch`, `srun`, GPU allocation via generic resources, fair-share) at recognition level. The tension to discuss: an interactive inference service wants GPUs available immediately and indefinitely, while a batch scheduler allocates them for bounded periods to many users. Ways platforms reconcile this (state as general possibilities, not as AI:AT's actual design, which you do not know): dedicated partitions or reserved nodes for services, running Kubernetes on part of the hardware, or long-lived allocations that host serving processes. Ask the interviewer how they do it.
+
+### Acceptance check
+- A clear `DEPLOYED-LOCAL` or `DESIGN ONLY` label on every KServe and GPU item.
+- The three decision notes written.
+- You can explain the three-layer relationship without notes.
+
+### Interview talking points
+- Where vLLM ends and a platform begins: vLLM batches and generates; authentication, quotas, routing, lifecycle, and observability are layers around it.
+- Utilization vs isolation as the central trade-off in GPU sharing.
+- Why LLM autoscaling is harder than web autoscaling: slow cold start (loading large weights), GPU scarcity, and queue-based rather than CPU-based signals.
+
+---
+
+## 14. Phase 8: Architecture documentation
+
+### Goal
+Three short documents that someone could use to understand the system without you in the room. Writing them also exposes gaps in your understanding.
+
+### Tasks
+
+**8.1 `docs/architecture/inference-platform.md`**
+- Diagram (Mermaid is fine; GitHub renders it) of: clients, gateway, queue/router, vLLM, metrics pipeline, and the Kubernetes/KServe layer as target state.
+- A table of components: role, technology, status label (`DEPLOYED-LOCAL`, `MOCK`, `DESIGN ONLY`).
+- A "what would change in production" section: authentication provider, distributed rate limiting, durable queue, secrets management, TLS, multi-replica metering, audit logs, upgrade strategy.
+
+**8.2 `docs/architecture/multi-tenant-request-flow.md`**
+- Sequence diagram of one request: auth, limit check, forward, stream, usage capture, record, metrics.
+- Mark exactly where tokens are counted, where quota is enforced, where latency is recorded, where tenant identity is attached.
+- A failure-modes table: backend down, slow backend, client disconnect, quota exhausted, metering write failure (decide: fail the request or record asynchronously and reconcile; state your choice and the trade-off).
+
+**8.3 `docs/architecture/rag-pipeline.md`**
+- Ingestion path and query path as separate diagrams.
+- Provenance fields and where tenant filtering is enforced.
+- Evaluation loop.
+
+**8.4 `docs/references.md`**
+- URLs, access dates, one-line descriptions. Prefer official docs, papers, project repositories. Mark anything you did not verify.
+
+**8.5 Operations note (reuse your real experience)**
+- `docs/operations.md`: how you back up stateful containers (your Restic stop-backup-start approach: why stopping stateful services avoids inconsistent snapshots, deduplication, scheduling), how you pin GPUs, how you upgrade vLLM versions. This is genuine operational experience and fits an infrastructure role.
+
+### Prompt block
+```text
+Here is my gateway code and my notes. Draft docs/architecture/multi-tenant-request-flow.md with a Mermaid sequence diagram
+and a failure-modes table. Only describe behavior that exists in the code; where the code does not handle a case, say "not handled"
+instead of inventing behavior. Then list three weaknesses of the design that a reviewer would raise.
+```
+
+### Acceptance check
+Every diagram element corresponds to something in the repo or is explicitly labelled design-only.
+
+---
+
+## 15. Phase 9: Theory cards
+
+One page each in `docs/theory/`. Write each as: what it is, why it exists, how it works in 5 bullets, trade-offs, one connection to something you built, and three questions you could be asked. Rehearse aloud. Use the AI to quiz you, then correct it where it is wrong. Contents to cover:
+
+**9.1 LLM inference mechanics**
+- Decoder-only autoregressive generation: one token per forward step, each step attends to previous tokens.
+- **KV cache:** stores keys and values of previous tokens per layer so they are not recomputed. Rough size per token is `2 x layers x kv_heads x head_dim x bytes_per_element`; total grows linearly with context length and with concurrent sequences. This is why long contexts and high concurrency compete for the same memory, and why your fp8 KV cache setting increases capacity at some precision cost.
+- **Prefill vs decode:** prefill processes the whole prompt in parallel (compute-bound, determines much of time to first token); decode produces one token at a time (typically memory-bandwidth-bound because each step reads the weights and KV cache).
+- **PagedAttention:** allocates KV cache in fixed-size blocks, like virtual memory paging, reducing fragmentation and allowing flexible sharing (for example of prefixes).
+- **Continuous batching:** requests join and leave the running batch at token granularity instead of waiting for a whole batch to finish, improving utilization.
+- **Prefix caching:** reuse KV cache for shared prompt prefixes (system prompts, RAG templates); explain when it helps.
+- **Speculative decoding** (relevant to your MTP/DSpark configs): a cheap draft proposes several tokens, the main model verifies them in one pass; accepted tokens come for free, rejected ones are discarded; output distribution is preserved when implemented correctly; gain depends on the acceptance rate. Describe MTP and DSpark only as far as your own docs and the vendors' docs support; do not claim internals you have not read.
+- **Quantization** (NVFP4, fp8): fewer bits for weights and/or KV cache reduce memory and bandwidth needs; trade-off is accuracy risk and hardware/kernel support. Tie to your Blackwell GPU and NVFP4 checkpoints.
+- Chunked prefill and scheduling at a one-line level: long prefills can stall decoding for other requests, so servers can split them.
+
+**9.2 Architectures**
+- Transformer encoder-only (BERT-like; embeddings, classification, reranking), decoder-only (GPT-like; generation), encoder-decoder (T5-like; translation, summarization).
+- Attention variants at recognition level: multi-head, multi-query, grouped-query (reduces KV-cache size, which is why it matters for serving).
+- **Mixture of Experts:** a router selects a few experts per token, so compute per token follows active parameters, but all experts' weights must still be resident (or sharded) in memory. Your Gemma 4 26B-A4B naming reflects total vs active parameters; explain "26B total, about 4B active" correctly as a compute statement, not a memory statement. Routing introduces load-balancing concerns and communication costs when experts are spread over GPUs.
+- **Engram:** per the notes you were given, conditional memory based on hashed N-gram embedding lookup that complements MoE's conditional computation, with lookup at selected layers and a learned gate controlling how much retrieved information is used, and with the lookup table potentially held in host memory because addresses depend on token information. Treat this as unverified until you read the paper: take the mechanism and any numbers only from the paper, and discard the incorrect "lookup only when uncertain" explanation and the unverified parameter counts from the voice note.
+- Be able to draw the data flow for MoE and for Engram on a whiteboard.
+
+**9.3 Sampling and context**
+- Temperature (sharpness of the distribution), top-p (smallest set of tokens whose cumulative probability exceeds p), top-k (fixed number of most likely tokens), min-p (threshold relative to the top token's probability), repetition/presence/frequency penalties, stop sequences, max output tokens, seed (reproducibility is not guaranteed across hardware or batching).
+- Context window includes prompt plus output. Long-context models can still use information poorly, especially in the middle; retrieval can beat stuffing.
+- Conversation memory strategies: sliding window, summarization, retrieval of past turns.
+
+**9.4 Model selection and cost**
+- A decision framework: define the task, build a representative test set, test candidate models, compare quality vs cost and latency, consider context length, licence, data residency, hosting requirements, and operational risk.
+- Routing and cascades: cheap model first, escalate on low confidence or hard classes of query. Caching of repeated prompts or retrieval results.
+- Price intuition: input vs output tokens are priced differently; long RAG contexts raise input cost and latency.
+
+**9.5 Embeddings and vector search**
+- Embedding as a learned mapping to a vector; similarity via cosine or dot product (equivalent for normalized vectors).
+- ANN: HNSW (graph-based, good recall and speed, higher memory) vs IVF (clustering-based, can be more memory-efficient, recall depends on probes); recall vs latency vs memory trade-offs; filtered search complicates indexes.
+- Multimodal embeddings (your CLIP work): text and images embedded into a shared space, enabling text-to-image matching and zero-shot classification by comparing an image embedding with text-prompt embeddings. Be ready to state exactly what your Country211 notebook measured and what it did not.
+- Qdrant vs pgvector decision in one paragraph.
+
+**9.6 Security and privacy for LLM platforms (often forgotten, strong signal)**
+- Prompt injection (especially with RAG and agents: retrieved text is untrusted input), data exfiltration through tool calls, tenant data leakage via shared caches (for example prefix caching across tenants is a leakage risk worth mentioning), secrets handling, logging of sensitive prompts, authentication and key rotation.
+
+**9.7 Reliability**
+- Timeouts, retries with backoff, circuit breakers, load shedding, graceful degradation, idempotency, backpressure, and capacity planning from your measurements.
+
+---
+
+## 16. Phase 10: Interview defence of the build
+
+### Goal
+Turn the repo into answers. This phase has no code except the demo script.
+
+### Tasks
+
+**10.1 Demo script (`docs/interview/demo-script.md`)**
+A 3 to 5 minute path that you can run without improvisation and that survives something going wrong:
+1. Show the architecture diagram (30 seconds).
+2. Send a streamed request through the gateway (30 seconds).
+3. Show per-tenant usage and a rate limit tripping (60 seconds).
+4. Show the dashboard during a short load burst (60 seconds).
+5. Show one RAG answer with citations and the eval table (60 seconds).
+6. Close with what is DESIGN ONLY and what you would do next.
+Prepare a fallback: screenshots or a short recording of each step in case the live demo fails. Assume you may be asked to describe rather than run it, and that screen sharing may not be possible.
+
+**10.2 Project stories (`docs/interview/project-stories.md`)**
+Write each as: problem, approach, evidence, trade-off, next step. Stories:
+1. This platform build (and what you learned about token metering and queueing).
+2. Your self-hosted vLLM operations (versions, flags, GPU pinning, backups).
+3. RAG with evaluation.
+4. One non-LLM project (LUT-SNN/FPGA, the C++ JIT, or Country211 CLIP), with precise status wording: planned, simulated, synthesized, timing-reviewed, hardware-validated. Do not blur them.
+
+**10.3 Q&A bank (`docs/interview/qa-bank.md`)**
+For each question: a 30 to 90 second answer written as bullets, the evidence label of your supporting experience, and a follow-up you expect. Cover at least:
+- API: what is an LLM API; how to call one from Python; how to stream to a React frontend; handling 429s.
+- RAG: pipeline; evaluation; agentic vs classic; vector vs tree retrieval; embeddings; vector database choice; whether PostgreSQL can store embeddings (yes, with pgvector).
+- Models: sampling parameters; model selection; KV cache; prefill vs decode; MoE; Engram.
+- Infra: Kubernetes basics; Pod vs Deployment vs Service; vLLM; PagedAttention; continuous batching; KServe; how they fit; serving a model to multiple teams; quotas and metering; metrics to monitor; finding a bottleneck; HPC vs online inference; GPU sharing trade-offs; zero-downtime model rollout.
+- Behavioral: a hard problem you solved; a failed approach; learning a new technology fast; working in a small team.
+
+**10.4 Gap statements**
+Prepare one honest sentence for each gap: "I have not run KServe in production; I built X and Y to learn the concepts, and here is how I would approach it." Honest and specific beats bluffing every time.
+
+**10.5 Mock interviews with the AI**
+- Prompt the AI to act as a skeptical platform engineer who has read your repo summary. Ask it to probe the weakest claims and interrupt with follow-ups.
+- Record yourself. Review for filler, missing trade-offs, and overclaiming.
+- Score using the README scorecard categories; aim for no category below 3.
+
+**Prompt block**
+```text
+Act as a senior engineer on an AI inference platform team interviewing me. Here is a summary of my project: [paste README status table].
+Ask one question at a time, starting broad and then probing. When I answer, point out: missing trade-offs, claims not backed by what I built,
+and technical inaccuracies. Do not accept vague answers. After 10 questions, give me a scorecard and the three highest-impact things to fix.
+```
+
+---
