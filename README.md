@@ -30,8 +30,8 @@ Rule: `DESIGN ONLY` and `MOCK` items must be called that in the interview.
 | 0.4 | `docs/decisions/0001-backend.md` | IMPLEMENTED | real vLLM for demos + MOCK for tests/K8s, per the plan's recommendation |
 | 0.5 | `backend/README.md` vLLM runbook | DESIGN ONLY | exact commands transcribed from validated personal docs; secrets replaced with placeholders; re-run on the GPU server pending |
 | 0.6 | Mock backend (`backend/mock_backend/`) | MOCK, TESTED | OpenAI-compatible chat completions (stream + non-stream), usage, latency/error knobs; pytest green |
-| 1.1–1.6 | `client/llm_client.py` | (in progress) | built next; httpx, env fail-fast, split timeouts, retries + jitter + Retry-After, SSE streaming, TTFT/token capture |
-| 1.7 | Client tests (`tests/test_client.py`) | (in progress) | success, 429→success, 500→success, persistent 429, no-retry on 400, stream order, usage capture |
+| 1.1–1.6 | `client/llm_client.py` | IMPLEMENTED, TESTED | httpx, env fail-fast, split timeouts, retries + jitter + Retry-After, SSE streaming, TTFT/token capture |
+| 1.7 | Client tests (`tests/test_client.py`) | TESTED | success, 429→success, 500→success, persistent 429, no-retry on 400, stream order, usage capture |
 | 0/1 acceptance | Real-vLLM curls + live streamed demo | DESIGN ONLY | runs on the GPU server; steps recorded in `backend/README.md` |
 
 ## Deviations from the plan (recorded honestly)
